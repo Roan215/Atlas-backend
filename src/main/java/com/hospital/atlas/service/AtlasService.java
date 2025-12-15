@@ -6,12 +6,16 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Optional;
 
 @Service
 @RequiredArgsConstructor
 public class AtlasService {
-
+	private final MedicalResourceRepository resourceRepo;
+	private final BillItemRepository billItemRepo;
+	private final BillRepository billRepo;
 	private final HospitalRepository hospitalRepo;
 	private final PatientRepository patientRepo;
 	private final TriageTagRepository tagRepo;
@@ -107,39 +111,37 @@ public class AtlasService {
 		return recordRepo.findByPolicyNumber(policyNumber).orElseThrow(() -> new RuntimeException("Policy Not Found"));
 	}
 
-	public Bill generateBillPreview(Long patientId) {
-		// 1. Fetch Patient & Triage Info
-		Patient patient = patientRepo.findById(patientId).orElseThrow(() -> new RuntimeException("Patient not found"));
-		TriageTag tag = tagRepo.findByPatientId(patientId)
-				.orElseThrow(() -> new RuntimeException("Triage info not found"));
+public Bill generateBillPreview(Long patientId) {
+        // 1. CHECK DATABASE FIRST
+        // If a bill exists, return it (this fixes the "missing items" bug)
+        Optional<Bill> existingBill = billRepo.findByPatientId(patientId);
+        if (existingBill.isPresent()) {
+            return recalculateBill(existingBill.get());
+        }
 
-		// 2. Determine Base Cost based on INITIAL Condition (The fix we made earlier)
-		double baseCost = 500.00; // Standard Fee
-		String severity = tag.getInitialSeverity() != null ? tag.getInitialSeverity() : tag.getTagColor();
+        // 2. IF NO BILL EXISTS, CREATE PREVIEW
+        Patient patient = patientRepo.findById(patientId).orElseThrow(() -> new RuntimeException("Patient not found"));
+        
+        double baseCost = 100.00; // Fixed ER Fee
+        double ambulanceFee = 100.00; // Fixed Ambulance Fee
 
-		if ("RED".equals(severity))
-			baseCost = 2500.00; // Critical
-		else if ("YELLOW".equals(severity))
-			baseCost = 1200.00; // Urgent
+        double discount = 0.0;
+        double grossTotal = baseCost + ambulanceFee;
 
-		// 3. Calculate Discount
-		double discount = 0.0;
+        if (patient.getInsuranceRecord() != null) {
+            discount = grossTotal * patient.getInsuranceRecord().getPlan().getCoveragePercentage();
+        }
 
-		// CRITICAL CHECK: Does the patient have a linked Insurance Record?
-		if (patient.getInsuranceRecord() != null) {
-			// Calculate: 2500 * 0.80 = 2000 discount
-			discount = baseCost * patient.getInsuranceRecord().getPlan().getCoveragePercentage();
-		}
+        Bill bill = new Bill();
+        bill.setPatient(patient);
+        bill.setAmbulanceFee(ambulanceFee);
+        bill.setTotalAmount(grossTotal);
+        bill.setInsuranceCoverage(discount);
+        bill.setPatientPayable(grossTotal - discount);
+        bill.setStatus("PREVIEW"); // Mark as preview so frontend knows it's not saved yet
 
-		// 4. Build Bill
-		Bill bill = new Bill();
-		bill.setPatient(patient);
-		bill.setTotalAmount(baseCost);
-		bill.setInsuranceCoverage(discount);
-		bill.setPatientPayable(baseCost - discount); // e.g. 2500 - 2000 = 500 Payable
-
-		return bill;
-	}
+        return bill;
+    }
 
 	@Transactional
 	public void processDischarge(Long patientId) {
@@ -162,6 +164,7 @@ public class AtlasService {
 
 	@Transactional
 	public String seedDatabase() {
+		seedResources();
 		if (hospitalRepo.count() == 0) {
 			// 1. Create Hospitals
 			Hospital h1 = new Hospital();
@@ -199,4 +202,109 @@ public class AtlasService {
 	public List<InsuranceRecord> searchInsuranceByName(String name) {
 		return recordRepo.searchByName(name);
 	}
+
+	public void seedResources() {
+		if (resourceRepo.count() == 0) {
+			resourceRepo.save(new MedicalResource(null, "IV Kit", 50.00, "Pharmacy"));
+			resourceRepo.save(new MedicalResource(null, "X-Ray", 200.00, "Radiology"));
+			resourceRepo.save(new MedicalResource(null, "MRI Scan", 1200.00, "Radiology"));
+			resourceRepo.save(new MedicalResource(null, "Bandages (Pack)", 20.00, "Supplies"));
+			resourceRepo.save(new MedicalResource(null, "Painkillers (Dose)", 15.00, "Pharmacy"));
+		}
+	}
+
+	// 2. GET ALL RESOURCES (For the Dropdown)
+	public List<MedicalResource> getAllResources() {
+		return resourceRepo.findAll();
+	}
+
+	// 3. ADD OR UPDATE ITEM (Aggregation Logic)
+    @Transactional
+    public Bill addItemToBill(Long patientId, Long resourceId, int quantity) {
+        Bill bill = billRepo.findByPatientId(patientId).orElseGet(() -> {
+            Bill newBill = new Bill();
+            newBill.setPatient(patientRepo.findById(patientId).orElseThrow());
+            newBill.setStatus("PENDING");
+            newBill.setGeneratedAt(LocalDateTime.now());
+            return billRepo.save(newBill);
+        });
+
+        MedicalResource res = resourceRepo.findById(resourceId).orElseThrow();
+
+        // CHECK: Does this item already exist in the bill?
+        BillItem existingItem = bill.getItems().stream()
+                .filter(item -> item.getResource().getId().equals(resourceId))
+                .findFirst()
+                .orElse(null);
+
+        if (existingItem != null) {
+            // UPDATE existing item quantity
+            existingItem.setQuantity(existingItem.getQuantity() + quantity);
+            existingItem.setTotalPrice(existingItem.getQuantity() * res.getUnitPrice());
+            billItemRepo.save(existingItem);
+        } else {
+            // CREATE new item
+            BillItem newItem = new BillItem(bill, res, quantity);
+            billItemRepo.save(newItem);
+            // We must manually add to the list if we want recalculate to see it immediately
+            // (or just rely on the repo fetch in recalculate)
+        }
+
+        return recalculateBill(bill);
+    }
+
+ // 4. SMART REMOVE: Decrease Quantity or Delete
+    @Transactional
+    public Bill removeItemFromBill(Long itemId) {
+        BillItem item = billItemRepo.findById(itemId)
+            .orElseThrow(() -> new RuntimeException("Item not found"));
+        Bill bill = item.getBill();
+
+        // CHECK: Is there more than one?
+        if (item.getQuantity() > 1) {
+            // OPTION A: Just decrease the count
+            item.setQuantity(item.getQuantity() - 1);
+            // Recalculate the total price for this specific line item
+            item.setTotalPrice(item.getQuantity() * item.getResource().getUnitPrice());
+            billItemRepo.save(item);
+        } else {
+            // OPTION B: It's the last one, so delete the row
+            billItemRepo.delete(item);
+            // We must explicitly remove it from the parent object to update the calculation immediately
+            bill.getItems().remove(item);
+        }
+
+        return recalculateBill(bill);
+    }
+
+	// 4. RECALCULATE LOGIC
+private Bill recalculateBill(Bill bill) {
+        // A. Base Triage Fee -> CHANGED TO FLAT $100
+        double baseFee = 100.00; 
+
+        // B. Sum of Items
+        List<BillItem> items = billItemRepo.findByBillId(bill.getId());
+        // Force the bill to use the updated list if the repo list is empty (e.g. during delete)
+        if (items.isEmpty() && !bill.getItems().isEmpty()) {
+             // Fallback to in-memory items if transaction hasn't committed yet
+             items = bill.getItems();
+        }
+        
+        double resourcesTotal = items.stream().mapToDouble(BillItem::getTotalPrice).sum();
+
+        // C. Gross Total (Base $100 + Ambulance $100 + Resources)
+        double grossTotal = baseFee + bill.getAmbulanceFee() + resourcesTotal;
+
+        // D. Insurance
+        double discount = 0.0;
+        if (bill.getPatient().getInsuranceRecord() != null) {
+            discount = grossTotal * bill.getPatient().getInsuranceRecord().getPlan().getCoveragePercentage();
+        }
+
+        bill.setTotalAmount(grossTotal);
+        bill.setInsuranceCoverage(discount);
+        bill.setPatientPayable(grossTotal - discount);
+
+        return billRepo.save(bill);
+    }
 }

@@ -86,4 +86,22 @@ public class AtlasController {
 	public List<InsuranceRecord> searchInsurance(@RequestParam String name) {
 		return atlasService.searchInsuranceByName(name);
 	}
+	
+	@GetMapping("/resources")
+    public List<MedicalResource> getResources() {
+        return atlasService.getAllResources();
+    }
+
+    @PostMapping("/billing/{patientId}/add-item")
+    public Bill addBillItem(@PathVariable Long patientId, @RequestParam Long resourceId, @RequestParam int quantity) {
+        return atlasService.addItemToBill(patientId, resourceId, quantity);
+    }
+    
+ // ... existing addItem ...
+
+    // NEW ENDPOINT: Remove Item
+    @DeleteMapping("/billing/items/{itemId}")
+    public Bill removeBillItem(@PathVariable Long itemId) {
+        return atlasService.removeItemFromBill(itemId);
+    }
 }
