@@ -20,10 +20,12 @@ public class Patient {
     private String contactNumber;
     private String address;
 
-    // Insurance (for Billing)
-    private String insuranceProvider;
-    private String insuranceNumber;
-    private Double insuranceCoverage; // e.g., 0.80 for 80%
+ // Inside Patient.java
+ // Replace the old insurance string fields with this:
+
+     @OneToOne
+     @JoinColumn(name = "insurance_record_id")
+     private InsuranceRecord insuranceRecord;
 
     private LocalDateTime admissionDate;
 

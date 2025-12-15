@@ -15,12 +15,13 @@ public class TriageTag {
     @JoinColumn(name = "patient_id")
     private Patient patient;
 
-    private String tagColor; 
+    private String tagColor; // This changes live (Red -> Green)
     
-    // --- FIX START ---
-    @Column(name = "patient_condition") // "condition" is a reserved word, so we map it to "patient_condition"
+    // --- NEW FIELD ---
+    private String initialSeverity; // This stays fixed for billing (e.g., always "RED")
+
+    @Column(name = "patient_condition")
     private String condition;
-    // --- FIX END ---
 
     private String vitalSigns; 
     

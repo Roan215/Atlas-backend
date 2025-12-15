@@ -17,9 +17,9 @@ public class Bill {
     @OneToOne(fetch = FetchType.EAGER)
     private Patient patient;
 
-    private BigDecimal totalAmount;
-    private BigDecimal insuranceCoverage;
-    private BigDecimal patientPayable;
+    private double totalAmount;
+    private double insuranceCoverage;
+    private double patientPayable;
     
     // Status: 'PENDING', 'PAID', 'INSURANCE_PENDING'
     private String status;
